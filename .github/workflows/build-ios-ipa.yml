@@ -33,6 +33,10 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 100
     if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    # 全程统一用壳仓库的 Gemfile/lock：官方源码目录自带 Gemfile，若让 bundle install
+    # 在那边重写 lock，脚本再按壳仓库 lock 校验会因 Ruby 版本差异判定不一致而失败。
+    env:
+      BUNDLE_GEMFILE: ${{ github.workspace }}/Gemfile
 
     steps:
       - name: 检出壳仓库（工作流 + 脚本）
@@ -69,10 +73,6 @@ jobs:
           git submodule update --init --recursive --depth 1
           cd ..
           echo "源码版本: $(node -p "require('./upstream/package.json').version")"
-
-      # Gemfile.lock 随壳仓库保存（锁 CocoaPods 1.15.2），拷进源码目录与官方 Gemfile 配套。
-      - name: 准备 CocoaPods 版本锁
-        run: cp Gemfile.lock upstream/Gemfile.lock
 
       # 缓存 npm 下载与 Pods，缩短后续构建（key 含 lock 文件哈希）。
       - name: 缓存依赖
