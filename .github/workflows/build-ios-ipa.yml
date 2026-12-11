@@ -1,0 +1,122 @@
+name: Build iOS IPA
+
+run-name: 构建 iOS 未签名 IPA · upstream ${{ inputs.upstream_ref || 'v1.0.1' }}
+
+# 本仓库是「壳仓库」：只放本工作流与 scripts/build-ios-ipa.sh，不含 MusicFree 源码。
+# 每次构建从官方 maotoumao/MusicFree clone 指定 tag 的源码到 upstream/，
+# 由脚本幂等注入本地定制（Swift 6 兼容、三语文案、启动页文字、版本号），
+# 再 Archive 出 arm64 未加密 IPA，上传为 Artifact。
+#
+#   - 产物未签名、未加密（cryptid=0），JS 已内嵌，最低 iOS 16.4（Expo SDK 58 要求）。
+#   - 拿到 IPA 后用 Sideloadly / AltStore / ESign 等个人证书重签安装。
+#
+# 权限：只有仓库拥有者能手动触发（与项目其他工作流一致）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: '官方源码 tag / 分支（默认 v1.0.1）'
+        required: false
+        default: 'v1.0.1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ios-ipa
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 拉官方源码并构建未签名 IPA
+    runs-on: macos-26
+    timeout-minutes: 100
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+
+    steps:
+      - name: 检出壳仓库（工作流 + 脚本）
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: 选择 Xcode 26.2
+        run: sudo xcode-select -s /Applications/Xcode_26.2.app
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22.23.4'
+
+      - name: 确认工具链
+        run: xcodebuild -version && echo "node=$(node -v) ruby=$(ruby -v) pod=$(pod --version)"
+
+      # 官方源码不在本仓库，CI 时按指定 tag 拉取；--recurse-submodules 取 TagLib 等原生子模块。
+      - name: 克隆官方源码到 upstream/
+        env:
+          REF: ${{ inputs.upstream_ref || 'v1.0.1' }}
+        run: |
+          set -euo pipefail
+          echo "克隆官方源码 ref=$REF"
+          git clone --no-checkout https://github.com/maotoumao/MusicFree.git upstream
+          cd upstream
+          # 先按 tag 取；取不到再当分支取，两者都支持。
+          if git ls-remote --exit-code --tags origin "refs/tags/$REF" >/dev/null 2>&1; then
+            git fetch --depth 1 origin "refs/tags/$REF:refs/tags/$REF"
+          else
+            git fetch --depth 1 origin "refs/heads/$REF:refs/remotes/origin/$REF"
+          fi
+          git checkout --detach "$REF"
+          git submodule update --init --recursive --depth 1
+          cd ..
+          echo "源码版本: $(node -p "require('./upstream/package.json').version")"
+
+      # Gemfile.lock 随壳仓库保存（锁 CocoaPods 1.15.2），拷进源码目录与官方 Gemfile 配套。
+      - name: 准备 CocoaPods 版本锁
+        run: cp Gemfile.lock upstream/Gemfile.lock
+
+      # 缓存 npm 下载与 Pods，缩短后续构建（key 含 lock 文件哈希）。
+      - name: 缓存依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.npm
+            upstream/ios/Pods
+          key: ${{ runner.os }}-ios-${{ hashFiles('upstream/package-lock.json', 'upstream/ios/Podfile.lock', 'Gemfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ios-
+
+      - name: 安装 JS 依赖
+        working-directory: upstream
+        run: npm ci --no-audit --no-fund
+
+      - name: 安装 CocoaPods 依赖
+        working-directory: upstream/ios
+        run: |
+          bundle install
+          bundle exec pod install
+
+      # 脚本完成四处幂等定制 + Archive + 打包 + 验证，源码目录用 SOURCE_DIR 指定。
+      - name: 注入定制 + Archive + 打包 + 验证
+        env:
+          SOURCE_DIR: ${{ github.workspace }}/upstream
+          IPA_OUTPUT_DIR: ${{ runner.temp }}
+        run: bash scripts/build-ios-ipa.sh
+
+      - name: 上传 IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: musicfree-ios-unsigned
+          path: ${{ runner.temp }}/MusicFree-*-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 构建摘要
+        if: always()
+        run: |
+          {
+            echo "### iOS 未签名 IPA"
+            echo "- 上游 ref: \`${{ inputs.upstream_ref || 'v1.0.1' }}\`"
+            echo "- runner: macos-26 / Xcode 26.2"
+            echo "- 产物: musicfree-ios-unsigned（未签名，需第三方工具重签）"
+            echo "- 最低系统: iOS 16.4（Expo SDK 58 硬性要求）"
+          } >> "$GITHUB_STEP_SUMMARY"
